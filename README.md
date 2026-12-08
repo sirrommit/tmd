@@ -10,6 +10,8 @@ them into something unreadable again.
 It is a single Python file with no required dependencies, so it is easy to drop
 onto any machine you ssh into.
 
+![A wide markdown table: unreadable with cat, then aligned and scrolled sideways in tmd, then fitted to the screen with w](docs/demo.gif)
+
 > **Personal tool, shared as-is.** I wrote this for my own use and am sharing it
 > in case it is useful to someone else. There is no promise of support,
 > maintenance, or responses to issues. MIT licensed; fork freely.
@@ -70,6 +72,42 @@ A very wide table
 Misnumbered lists
  sample.md  39-53/142 37%  ◀▶ h/l col 40/148                     ? help  q quit
 ```
+
+Or press `w` to fit the table to the screen instead, wrapping text inside the
+cells. Each column first gets room for its longest word, and the remaining space
+goes to the columns with the most text (`docs/backups.md` at 80 columns):
+
+```text
+┌───────────┬──────────┬───────┬────────────┬───────────┬──────────────────────┐
+│ Tool      │ Language │ Dedup │ Encryption │ Remote    │ Notes                │
+│           │          │       │            │ targets   │                      │
+├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
+│ restic    │ Go       │ yes   │ always on  │ S3, B2,   │ Single static        │
+│           │          │       │            │ SFTP,     │ binary; snapshots    │
+│           │          │       │            │ REST,     │ are easy to browse   │
+│           │          │       │            │ rclone    │ and mount with FUSE  │
+├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
+│ borg      │ Python/C │ yes   │ optional   │ SSH only  │ Very fast and space  │
+│           │          │       │            │ (borg     │ efficient; remote    │
+│           │          │       │            │ serve)    │ repositories need    │
+│           │          │       │            │           │ borg on the server   │
+├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
+│ rsnapshot │ Perl     │ hard  │ none       │ SSH via   │ Simple and           │
+│           │          │ links │            │ rsync     │ transparent; every   │
+│           │          │       │            │           │ snapshot is a plain  │
+│           │          │       │            │           │ directory you can cp │
+│           │          │       │            │           │ from                 │
+├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
+│ duplicity │ Python   │ no    │ GPG        │ S3, SFTP, │ Full plus            │
+│           │          │       │            │ WebDAV,   │ incremental chains;  │
+│           │          │       │            │ many more │ restoring an old     │
+│           │          │       │            │           │ file can be slow     │
+└───────────┴──────────┴───────┴────────────┴───────────┴──────────────────────┘
+```
+
+Scrolling keeps every row on one line, which is easier for comparing across a
+row; fitting shows the whole table at once. `w` switches between them at any
+time, and `-t` starts in fit mode.
 
 `sample.md` in this repository is a deliberately messy document that exercises
 most features: `tmd sample.md`.
@@ -236,6 +274,13 @@ off, and the help screen (`?`) shows which engine is active.
   tables.
 - Not a complete CommonMark implementation. Rare constructs (e.g. link
   reference definitions spanning lines, nested HTML blocks) are approximated.
+
+## Re-recording the demo
+
+`docs/record-demo.sh` regenerates `docs/demo.gif`. It drives a scripted
+session through tmux, records it with [asciinema](https://asciinema.org) 3.x,
+and converts it with [agg](https://github.com/asciinema/agg); all three must be
+on your `PATH`.
 
 ## License
 
