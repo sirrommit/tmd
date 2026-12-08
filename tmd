@@ -1,0 +1,1677 @@
+#!/usr/bin/env python3
+"""tmd - a terminal markdown viewer that cleans up as it renders.
+
+* Tables are re-aligned with box-drawing borders. Wide tables are not
+  wrapped: they scroll horizontally (h/l, arrow keys), with the first
+  column optionally frozen. Press `w` to fit tables to the screen instead.
+* Ordered lists are renumbered and their markers right-aligned.
+* Paragraphs are reflowed to the terminal width. Code blocks are never
+  wrapped; long lines scroll horizontally like tables.
+* Inline markup (**bold**, *italic*, `code`, [links](...), ~~strike~~,
+  <br>, entities) is rendered instead of shown raw.
+
+Standard library only (Python 3.7+). Copy this single file anywhere.
+
+Usage: tmd [options] [FILE]      (reads stdin when FILE is omitted or '-')
+"""
+
+import argparse
+import curses
+import html
+import locale
+import os
+import re
+import shlex
+import shutil
+import sys
+import unicodedata
+from functools import lru_cache
+
+# --------------------------------------------------------------------------
+# Styles (bit flags)
+# --------------------------------------------------------------------------
+B, I, CODE, LINK, STRIKE, H1, H2, H3, H4, DIM, BORDER, BULLET, URL, QUOTE, MATCH = (
+    1 << n for n in range(15))
+# syntax highlighting token classes: keyword, string, comment, number, function, type, deleted
+SK, SS, SC, SN, SF, ST, SDEL = (1 << n for n in range(15, 22))
+HEAD = {1: H1, 2: H2, 3: H3, 4: H4, 5: H4, 6: H4}
+
+UNI = dict(h='─', v='│', tl='┌', tm='┬', tr='┐', ml='├', mm='┼', mr='┤', bl='└',
+           bm='┴', br='┘', h1='═', h2='─', hr='─', code='│', quote='┃',
+           bullets='•◦▪', left='‹', right='›')
+ASC = dict(h='-', v='|', tl='+', tm='+', tr='+', ml='+', mm='+', mr='+', bl='+',
+           bm='+', br='+', h1='=', h2='-', hr='-', code='|', quote='>',
+           bullets='*-+', left='<', right='>')
+
+# --------------------------------------------------------------------------
+# Display width helpers
+# --------------------------------------------------------------------------
+try:
+    from wcwidth import wcwidth as _wcwidth
+except Exception:  # pragma: no cover
+    _wcwidth = None
+
+
+@lru_cache(maxsize=8192)
+def cw(ch):
+    if ch == '\ufe0f':
+        # Emoji presentation selector: terminals draw a narrow base char followed by
+        # VS16 (e.g. the warning sign) as 2 columns. Redundant VS16 after an already
+        # wide char is removed when the document is loaded, so counting 1 here is right.
+        return 1
+    if _wcwidth is not None:
+        w = _wcwidth(ch)
+        return 0 if w < 0 else w
+    o = ord(ch)
+    if o < 32 or 0x7f <= o < 0xa0:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
+def sw(s):
+    return sum(cw(c) for c in s)
+
+
+def segw(segs):
+    return sum(sw(t) for t, _ in segs)
+
+
+def merge(chars):
+    """[(ch, style), ...] -> [(text, style), ...]"""
+    out = []
+    for ch, s in chars:
+        if out and out[-1][1] == s:
+            out[-1][0].append(ch)
+        else:
+            out.append(([ch], s))
+    return [(''.join(t), s) for t, s in out]
+
+
+def wrap(segs, width):
+    """Word-wrap styled segments. '\n' forces a break. Returns list of seg lists."""
+    width = max(width, 1)
+    chars = [(ch, s) for t, s in segs for ch in t]
+    toks = []  # ('w', chars) | ('s', style) | ('n',)
+    i, n = 0, len(chars)
+    while i < n:
+        ch = chars[i][0]
+        if ch == '\n':
+            toks.append(('n',))
+            i += 1
+        elif ch == ' ':
+            st = chars[i][1]
+            while i < n and chars[i][0] == ' ':
+                i += 1
+            toks.append(('s', st))
+        else:
+            j = i
+            while j < n and chars[j][0] not in ' \n':
+                j += 1
+            toks.append(('w', chars[i:j]))
+            i = j
+    lines, cur, curw, space = [], [], 0, None
+    for tok in toks:
+        if tok[0] == 'n':
+            lines.append(cur)
+            cur, curw, space = [], 0, None
+        elif tok[0] == 's':
+            space = tok[1] if cur else None
+        else:
+            word = tok[1]
+            ww = sum(cw(c) for c, _ in word)
+            need = ww + (1 if space is not None else 0)
+            if curw + need <= width:
+                if space is not None:
+                    cur.append((' ', space))
+                    curw += 1
+                cur.extend(word)
+                curw += ww
+            else:
+                if cur:
+                    lines.append(cur)
+                cur, curw = [], 0
+                for c in word:  # hard-split words longer than the line
+                    w = cw(c[0])
+                    if curw + w > width and cur:
+                        lines.append(cur)
+                        cur, curw = [], 0
+                    cur.append(c)
+                    curw += w
+            space = None
+    if cur or not lines:
+        lines.append(cur)
+    return [merge(l) for l in lines]
+
+
+def slice_segs(segs, a, b):
+    """Columns [a, b) of a styled line; double-width chars split at edges become spaces."""
+    out, col = [], 0
+    for t, s in segs:
+        if col >= b:
+            break
+        tw = sw(t)
+        if col + tw <= a:
+            col += tw
+            continue
+        buf = []
+        for ch in t:
+            w = cw(ch)
+            if col >= b:
+                break
+            if col < a:
+                if col + w > a:
+                    buf.append(' ' * (col + w - a))
+                col += w
+                continue
+            if col + w > b:
+                buf.append(' ' * (b - col))
+                col = b
+                break
+            buf.append(ch)
+            col += w
+        if buf:
+            out.append((''.join(buf), s))
+    return out
+
+
+def split_lines(segs):
+    lines = [[]]
+    for t, s in segs:
+        for k, p in enumerate(t.split('\n')):
+            if k:
+                lines.append([])
+            if p:
+                lines[-1].append((p, s))
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Inline parsing
+# --------------------------------------------------------------------------
+PUNCT = set('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~')
+RE_AUTOLINK = re.compile(r'<((?:https?|ftp|mailto|file):[^\s<>]*|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)>')
+RE_BAREURL = re.compile(r'(?:https?://|www\.)[^\s<]+')
+RE_BR = re.compile(r'<br\s*/?>', re.I)
+RE_COMMENT = re.compile(r'<!--.*?-->', re.S)
+RE_TAG = re.compile(r'<(b|strong|i|em|code|kbd|tt|samp|var|s|del|strike|u|ins|mark|'
+                    r'sup|sub|span|small|big|abbr|cite|q)(?:\s[^<>]*)?>', re.I)
+TAG_STYLE = {'b': B, 'strong': B, 'i': I, 'em': I, 'var': I, 'cite': I, 'code': CODE,
+             'kbd': CODE, 'tt': CODE, 'samp': CODE, 's': STRIKE, 'del': STRIKE,
+             'strike': STRIKE}
+
+
+def find_run(s, j, ch, run):
+    """Index of the next run of exactly `run` copies of ch at or after j, else -1."""
+    k = j
+    while True:
+        k = s.find(ch * run, k)
+        if k < 0:
+            return -1
+        e = k
+        while e < len(s) and s[e] == ch:
+            e += 1
+        if e - k == run:
+            return k
+        k = e
+
+
+def skip_code(s, k):
+    """s[k] == '`': return index after the code span, or after the backtick run."""
+    j = k
+    while j < len(s) and s[j] == '`':
+        j += 1
+    e = find_run(s, j, '`', j - k)
+    return e + (j - k) if e >= 0 else j
+
+
+def norm_label(s):
+    return ' '.join(s.lower().split())
+
+
+class Inline:
+    def __init__(self, refs):
+        self.refs = refs
+        self.show_urls = True
+
+    def plain(self, s):
+        return ''.join(t for t, _ in self.parse(s))
+
+    def parse(self, s, st=0):
+        out, buf = [], []
+
+        def flush():
+            if buf:
+                out.append((html.unescape(''.join(buf)), st))
+                buf.clear()
+
+        i, n = 0, len(s)
+        while i < n:
+            c = s[i]
+            if c == '\\' and i + 1 < n:
+                d = s[i + 1]
+                if d == '\n':
+                    flush(); out.append(('\n', st)); i += 2; continue
+                if d in PUNCT:
+                    flush(); out.append((d, st)); i += 2; continue
+                buf.append(c); i += 1; continue
+            if c == '\n':
+                flush(); out.append(('\n', st)); i += 1; continue
+            if c == '`':
+                j = i
+                while j < n and s[j] == '`':
+                    j += 1
+                k = find_run(s, j, '`', j - i)
+                if k >= 0:
+                    code = s[j:k].replace('\n', ' ')
+                    if len(code) > 2 and code[0] == ' ' and code[-1] == ' ' and code.strip():
+                        code = code[1:-1]
+                    flush(); out.append((code, st | CODE)); i = k + (j - i); continue
+                buf.append(s[i:j]); i = j; continue
+            if c == '!' and s.startswith('[', i + 1):
+                r = self.link(s, i + 1)
+                if r:
+                    text, url, end = r
+                    alt = self.plain(text).strip()
+                    flush()
+                    out.append(('[image' + (': ' + alt if alt else '') + ']', st | DIM))
+                    if self.show_urls and url:
+                        out.append((' (' + url + ')', URL))
+                    i = end; continue
+            if c == '[':
+                if s.startswith('[^', i):
+                    k = s.find(']', i)
+                    if k > i + 2 and not any(x.isspace() for x in s[i:k]):
+                        flush(); out.append(('[' + s[i + 2:k] + ']', st | DIM)); i = k + 1; continue
+                r = self.link(s, i)
+                if r:
+                    text, url, end = r
+                    flush()
+                    inner = self.parse(text, st | LINK)
+                    out.extend(inner)
+                    if self.show_urls and url and not url.startswith('#'):
+                        p = ''.join(t for t, _ in inner).strip()
+                        if p != url and 'mailto:' + p != url and 'http://' + p != url \
+                                and 'https://' + p != url:
+                            out.append((' (' + url + ')', URL))
+                    i = end; continue
+            if c == '<':
+                m = RE_BR.match(s, i)
+                if m:
+                    flush(); out.append(('\n', st)); i = m.end(); continue
+                m = RE_COMMENT.match(s, i)
+                if m:
+                    flush(); i = m.end(); continue
+                m = RE_AUTOLINK.match(s, i)
+                if m:
+                    flush(); out.append((m.group(1), st | LINK)); i = m.end(); continue
+                m = RE_TAG.match(s, i)
+                if m:
+                    tag = m.group(1).lower()
+                    close = re.compile(r'</' + tag + r'\s*>', re.I).search(s, m.end())
+                    if close:
+                        flush()
+                        out.extend(self.parse(s[m.end():close.start()], st | TAG_STYLE.get(tag, 0)))
+                        i = close.end(); continue
+            if c in 'hw' and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] in '/.:')):
+                m = RE_BAREURL.match(s, i)
+                if m:
+                    url = m.group(0)
+                    while url and url[-1] in '.,:;!?*_~\'"':
+                        url = url[:-1]
+                    while url.endswith(')') and url.count(')') > url.count('('):
+                        url = url[:-1]
+                    if len(url) > 8:
+                        flush(); out.append((url, st | LINK)); i += len(url); continue
+            if c in '*_~':
+                r = self.emph(s, i, st)
+                if r:
+                    flush(); out.extend(r[0]); i = r[1]; continue
+                j = i
+                while j < n and s[j] == c:
+                    j += 1
+                buf.append(s[i:j]); i = j; continue
+            buf.append(c)
+            i += 1
+        flush()
+        return out
+
+    @staticmethod
+    def next_run(s, k, c):
+        n = len(s)
+        while k < n:
+            ch = s[k]
+            if ch == '\\':
+                k += 2
+            elif ch == '`':
+                k = skip_code(s, k)
+            elif ch == c:
+                j = k
+                while j < n and s[j] == c:
+                    j += 1
+                return k, j - k
+            else:
+                k += 1
+        return None
+
+    def emph(self, s, i, st):
+        c, n = s[i], len(s)
+        j = i
+        while j < n and s[j] == c:
+            j += 1
+        run = j - i
+        prev = s[i - 1] if i > 0 else ' '
+        nxt = s[j] if j < n else ' '
+        if nxt.isspace() or (c == '_' and prev.isalnum()):
+            return None
+        if c == '~':
+            if run != 2:
+                return None
+            uses = [2]
+        else:
+            if run > 3:
+                return None
+            uses = [run] + ([1, 2] if run == 3 else [])
+        for use in uses:
+            k = j
+            while True:
+                r = self.next_run(s, k, c)
+                if not r:
+                    break
+                p, rl = r
+                e = p + rl
+                ok = not s[p - 1].isspace() and (c != '_' or e >= n or not s[e].isalnum())
+                if ok:
+                    if c == '~':
+                        good = rl == 2
+                    elif use == 1:
+                        good = rl == 1 or rl >= 3
+                    elif use == 2:
+                        good = rl == 2 or rl >= 3
+                    else:
+                        good = rl >= 3
+                    if good:
+                        sty = STRIKE if c == '~' else {1: I, 2: B, 3: B | I}[use]
+                        return self.parse(s[i + use:e - use], st | sty), e
+                k = e
+        return None
+
+    def link(self, s, i):
+        """s[i] == '['. Returns (text, url, end) or None."""
+        n = len(s)
+        depth, j = 0, i
+        while j < n:
+            ch = s[j]
+            if ch == '\\':
+                j += 2; continue
+            if ch == '`':
+                j = skip_code(s, j); continue
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        else:
+            return None
+        text = s[i + 1:j]
+        if j + 1 < n and s[j + 1] == '(':
+            k, depth = j + 2, 1
+            while k < n:
+                ch = s[k]
+                if ch == '\\':
+                    k += 2; continue
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            if k < n:
+                inside = s[j + 2:k].strip()
+                if inside.startswith('<') and '>' in inside:
+                    url = inside[1:inside.index('>')]
+                else:
+                    url = inside.split()[0] if inside else ''
+                return text, url, k + 1
+        if j + 1 < n and s[j + 1] == '[':
+            k = s.find(']', j + 2)
+            if k >= 0:
+                url = self.refs.get(norm_label(s[j + 2:k] or text))
+                if url is not None:
+                    return text, url, k + 1
+        url = self.refs.get(norm_label(text))
+        if url is not None:
+            return text, url, j + 1
+        return None
+
+
+# --------------------------------------------------------------------------
+# Syntax highlighting: Pygments when available, else a generic built-in
+# --------------------------------------------------------------------------
+try:
+    import pygments
+    from pygments.lexers import get_lexer_by_name
+    from pygments.token import Token
+    from pygments.util import ClassNotFound
+except Exception:  # pragma: no cover
+    pygments = None
+
+LANG_ALIAS = {'front': 'yaml', 'sh': 'bash', 'shell': 'bash', 'zsh': 'bash', 'py': 'python',
+              'js': 'javascript', 'ts': 'typescript', 'rs': 'rust', 'yml': 'yaml',
+              'md': 'markdown', 'c++': 'cpp', 'golang': 'go', 'kt': 'kotlin',
+              'rb': 'ruby', 'hs': 'haskell', 'ps1': 'powershell', 'tf': 'terraform'}
+
+
+def norm_lang(lang):
+    lang = lang.strip('{}.').lower()
+    if lang.startswith('language-'):
+        lang = lang[9:]
+    return LANG_ALIAS.get(lang, lang)
+
+
+def pygments_style(tt):
+    if tt in Token.Comment.Preproc or tt in Token.Comment.PreprocFile:
+        return SK
+    if tt in Token.Comment:
+        return SC
+    if tt in Token.Keyword.Type:
+        return ST
+    if tt in Token.Keyword or tt in Token.Operator.Word or tt in Token.Name.Tag:
+        return SK
+    if tt in Token.Name.Builtin or tt in Token.Name.Exception:
+        return ST
+    if tt in Token.Name.Function or tt in Token.Name.Class or tt in Token.Name.Decorator \
+            or tt in Token.Name.Attribute or tt in Token.Name.Namespace:
+        return SF
+    if tt in Token.Literal.String:
+        return SS
+    if tt in Token.Literal.Number or tt in Token.Name.Constant:
+        return SN
+    if tt in Token.Generic.Inserted:
+        return SS
+    if tt in Token.Generic.Deleted or tt in Token.Generic.Error:
+        return SDEL
+    if tt in Token.Generic.Heading or tt in Token.Generic.Subheading:
+        return B
+    if tt in Token.Generic.Prompt:
+        return SK
+    return 0
+
+
+GEN_KW = set("""
+if else elif elsif unless for foreach while do loop return def defn function fn func fun
+lambda class struct enum union trait impl interface module mod package namespace import
+from export use using require include extends implements const let var val mut static
+public private protected internal final abstract override virtual async await yield
+match case switch default when break continue goto pass try except catch finally raise
+throw throws new delete in is not and or xor with as where select insert update create
+table into values join on group order by having limit set begin end then fi done esac
+local global echo exit typeof instanceof sizeof void self this super true false null nil
+none undefined True False None NULL
+""".split())
+GEN_TYPES = set("""
+int float double char bool boolean string str byte short long unsigned signed usize isize
+i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 auto list dict tuple map vec option result any
+""".split())
+HASH_LANGS = {'python', 'bash', 'ruby', 'perl', 'r', 'yaml', 'toml', 'make', 'makefile',
+              'dockerfile', 'nix', 'elixir', 'powershell', 'cmake', 'conf', 'ini', 'tcl',
+              'awk', 'fish', 'julia', 'nim', 'crystal', 'coffeescript', 'terraform', 'hcl'}
+SLASH_LANGS = {'c', 'cpp', 'h', 'hpp', 'java', 'javascript', 'typescript', 'jsx', 'tsx',
+               'go', 'rust', 'swift', 'kotlin', 'scala', 'cs', 'csharp', 'php', 'dart',
+               'groovy', 'css', 'scss', 'less', 'zig', 'json5', 'jsonc', 'proto', 'glsl',
+               'solidity', 'objc', 'd', 'v'}
+DASH_LANGS = {'sql', 'lua', 'haskell', 'ada', 'elm', 'vhdl', 'plsql', 'psql', 'mysql'}
+XML_LANGS = {'html', 'xml', 'svg', 'markdown', 'vue', 'xhtml'}
+NOCOMMENT_LANGS = {'json', 'text', 'txt', 'plain', 'output', 'log', 'console'}
+STRING_RE = (r'"""[\s\S]*?"""' + r"|'''[\s\S]*?'''" +
+             r'|"(?:\\.|[^"\\\n])*"' + r"|'(?:\\.|[^'\\\n])*'" + r'|`(?:\\.|[^`\\])*`')
+_gen_cache = {}
+
+
+def generic_regex(lang):
+    rx = _gen_cache.get(lang)
+    if rx:
+        return rx
+    if lang in HASH_LANGS:
+        com = [r'(?<![$\w])#.*']
+    elif lang in SLASH_LANGS:
+        com = [r'(?<!:)//.*', r'/\*[\s\S]*?\*/']
+    elif lang in DASH_LANGS:
+        com = [r'--.*', r'/\*[\s\S]*?\*/']
+    elif lang in XML_LANGS:
+        com = [r'<!--[\s\S]*?-->']
+    elif lang in NOCOMMENT_LANGS:
+        com = []
+    else:  # unknown language: accept the common forms, but only after whitespace
+        com = [r'(?<!\S)#.*', r'(?<!\S)//.*', r'/\*[\s\S]*?\*/']
+    parts = ['(?P<c>' + '|'.join(com) + ')'] if com else []
+    parts += [
+        '(?P<s>' + STRING_RE + ')',
+        r'(?P<n>\b(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?)\b)',
+        r'(?P<w>[A-Za-z_][A-Za-z0-9_]*)(?P<call>\s*\()?',
+    ]
+    rx = _gen_cache[lang] = re.compile('|'.join(parts), re.M)
+    return rx
+
+
+def generic_highlight(text, lang):
+    """Language-agnostic highlighting: comments, strings, numbers, keywords, calls."""
+    if lang in ('diff', 'patch'):
+        out = []
+        for l in text.split('\n'):
+            st = SS if l.startswith('+') else SDEL if l.startswith('-') else \
+                SK if l.startswith('@@') else 0
+            out.append((l + '\n', st))
+        return out
+    out, pos = [], 0
+    for m in generic_regex(lang).finditer(text):
+        if m.group('w') is not None:
+            word = m.group('w')
+            if lang in DASH_LANGS:  # SQL and friends are case-insensitive
+                word = word.lower()
+            st = SK if word in GEN_KW else ST if word in GEN_TYPES else \
+                SF if m.group('call') else 0
+            if not st:
+                continue
+            a, b = m.start('w'), m.end('w')
+        else:
+            st = SC if m.lastgroup == 'c' else SS if m.lastgroup == 's' else SN
+            a, b = m.start(), m.end()
+        if a > pos:
+            out.append((text[pos:a], 0))
+        out.append((text[a:b], st))
+        pos = b
+    out.append((text[pos:], 0))
+    return out
+
+
+def highlight_code(lang, body, engine):
+    """Return one styled-segment list per line of `body`, or None for no highlighting."""
+    lang = norm_lang(lang)
+    if not lang or engine == 'off':
+        return None
+    text = '\n'.join(body)
+    toks = None
+    if engine == 'auto' and pygments is not None:
+        try:
+            lexer = get_lexer_by_name(lang, stripnl=False, stripall=False, ensurenl=True)
+            toks = [(v, pygments_style(t)) for t, v in lexer.get_tokens(text)]
+        except Exception:  # unknown language (ClassNotFound) or lexer failure
+            toks = None
+    if toks is None:
+        toks = generic_highlight(text, lang)
+    lines = split_lines(toks)[:len(body)]
+    while len(lines) < len(body):
+        lines.append([])
+    return lines
+
+
+def syntax_engine_name(engine):
+    if engine == 'off':
+        return 'off'
+    if engine == 'auto' and pygments is not None:
+        return 'pygments ' + pygments.__version__
+    return 'built-in'
+
+
+# --------------------------------------------------------------------------
+# Block parsing
+# --------------------------------------------------------------------------
+RE_ATX = re.compile(r'^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$')
+RE_FENCE = re.compile(r'^( {0,3})(`{3,}|~{3,})\s*(.*)$')
+RE_HR = re.compile(r'^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$')
+RE_LIST = re.compile(r'^( *)([-+*]|\d{1,9}[.)])(?:( +)(.*)|$)')
+RE_QUOTE = re.compile(r'^ {0,3}> ?(.*)$')
+RE_SETEXT = re.compile(r'^ {0,3}(=+|-+)[ \t]*$')
+RE_DELIM = re.compile(r'^ *\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$')
+RE_REFDEF = re.compile(r'^ {0,3}\[([^\]^][^\]]*)\]:\s*<?(\S+?)>?(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$')
+RE_HTML = re.compile(r'^ {0,3}<(?:/?[A-Za-z][A-Za-z0-9-]*(?:\s|/?>|$)|!--|![A-Z]|\?)')
+RE_TASK = re.compile(r'^\[([ xX])\](?:\s+(.*)|$)')
+RE_NUM = re.compile(r'^[-+]?[$€£¥]?\s?\d[\d,_ ]*(?:\.\d+)?\s?(?:%|[kKMGTB]|ms|s|x)?$|^[-+]?\.\d+$')
+
+
+def indent(line):
+    return len(line) - len(line.lstrip(' '))
+
+
+def strip_n(line, k):
+    ind = indent(line)
+    return line[min(ind, k):]
+
+
+def fence_open(line):
+    m = RE_FENCE.match(line)
+    if not m or (m.group(2)[0] == '`' and '`' in m.group(3)):
+        return None
+    return m.group(2)[0], len(m.group(2))
+
+
+def fence_close(line, f):
+    return re.match(r'^ {0,3}' + re.escape(f[0]) + '{' + str(f[1]) + r',}\s*$', line)
+
+
+def list_match(line):
+    """List item match, excluding thematic breaks like '- - -'."""
+    if RE_HR.match(line):
+        return None
+    return RE_LIST.match(line)
+
+
+def starts_block(line, in_para=False):
+    if fence_open(line) or RE_ATX.match(line) or RE_HR.match(line) or RE_QUOTE.match(line):
+        return True
+    m = list_match(line)
+    if m and m.group(4):
+        if not in_para or not m.group(2)[0].isdigit() or m.group(2)[:-1] == '1':
+            return True
+    return False
+
+
+def is_table(lines, i):
+    return ('|' in lines[i] and i + 1 < len(lines) and '|' in lines[i + 1]
+            and '-' in lines[i + 1] and RE_DELIM.match(lines[i + 1]) is not None)
+
+
+def split_row(line):
+    s = line.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|') and not s.endswith('\\|'):
+        s = s[:-1]
+    cells, cur, i, n = [], [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == '\\' and i + 1 < n:
+            cur.append('|' if s[i + 1] == '|' else s[i:i + 2]); i += 2; continue
+        if c == '`':
+            e = skip_code(s, i)
+            cur.append(s[i:e].replace('\\|', '|')); i = e; continue
+        if c == '|':
+            cells.append(''.join(cur).strip()); cur = []; i += 1; continue
+        cur.append(c)
+        i += 1
+    cells.append(''.join(cur).strip())
+    return cells
+
+
+class Parser:
+    def __init__(self):
+        self.refs = {}
+
+    def document(self, text):
+        text = text.replace('\r\n', '\n').replace('\r', '\n').lstrip('﻿')
+        text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '?', text)
+        text = re.sub('(.)\ufe0f', lambda m: m.group(1) if cw(m.group(1)) != 1 else m.group(0), text)
+        lines = [l.expandtabs(4).rstrip('\n') for l in text.split('\n')]
+        blocks = []
+        if lines and lines[0].strip() == '---':  # YAML front matter
+            for k in range(1, min(len(lines), 200)):
+                if lines[k].strip() in ('---', '...'):
+                    blocks.append(('code', 'front matter', lines[1:k]))
+                    lines = lines[k + 1:]
+                    break
+        return blocks + self.parse(lines)
+
+    def parse(self, lines):
+        out, i, n = [], 0, len(lines)
+        while i < n:
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
+            f = fence_open(line)
+            if f:
+                ind = len(RE_FENCE.match(line).group(1))
+                info = RE_FENCE.match(line).group(3).strip()
+                body, i = [], i + 1
+                while i < n and not fence_close(lines[i], f):
+                    body.append(strip_n(lines[i], ind))
+                    i += 1
+                i += 1
+                out.append(('code', info.split()[0] if info else '', body))
+                continue
+            m = RE_ATX.match(line)
+            if m:
+                t = re.sub(r'(?:^|[ \t]+)#+[ \t]*$', '', m.group(2) or '')
+                out.append(('heading', len(m.group(1)), t.strip()))
+                i += 1
+                continue
+            if RE_HR.match(line):
+                out.append(('hr',))
+                i += 1
+                continue
+            if RE_QUOTE.match(line):
+                body = []
+                while i < n:
+                    m = RE_QUOTE.match(lines[i])
+                    if m:
+                        body.append(m.group(1))
+                    elif lines[i].strip() and body and body[-1].strip() \
+                            and not starts_block(lines[i], True):
+                        body.append(lines[i])
+                    else:
+                        break
+                    i += 1
+                out.append(('quote', self.parse(body)))
+                continue
+            if list_match(line):
+                blk, i = self.parse_list(lines, i)
+                out.append(blk)
+                continue
+            if indent(line) >= 4:
+                body = []
+                while i < n and (not lines[i].strip() or indent(lines[i]) >= 4):
+                    body.append(lines[i][4:])
+                    i += 1
+                while body and not body[-1].strip():
+                    body.pop()
+                out.append(('code', '', body))
+                continue
+            if line.lstrip().startswith('<!--'):
+                while i < n and '-->' not in lines[i]:
+                    i += 1
+                rest = lines[i].split('-->', 1)[1] if i < n else ''
+                i += 1
+                if rest.strip():
+                    out.append(('para', [rest]))
+                continue
+            if RE_HTML.match(line):
+                body = []
+                while i < n and lines[i].strip():
+                    body.append(lines[i])
+                    i += 1
+                out.append(('html', body))
+                continue
+            if is_table(lines, i):
+                head = split_row(line)
+                aligns = []
+                for d in split_row(lines[i + 1]):
+                    l, r = d.startswith(':'), d.endswith(':')
+                    aligns.append('c' if l and r else 'r' if r else 'l' if l else None)
+                i += 2
+                rows = []
+                while i < n and lines[i].strip() and '|' in lines[i]:
+                    rows.append(split_row(lines[i]))
+                    i += 1
+                out.append(('table', aligns, head, rows))
+                continue
+            m = RE_REFDEF.match(line)
+            if m:
+                self.refs.setdefault(norm_label(m.group(1)), m.group(2))
+                i += 1
+                continue
+            para = [line]
+            i += 1
+            while i < n:
+                ln = lines[i]
+                if not ln.strip():
+                    break
+                sm = RE_SETEXT.match(ln)
+                if sm:
+                    out.append(('heading', 1 if sm.group(1)[0] == '=' else 2,
+                                ' '.join(p.strip() for p in para)))
+                    para = None
+                    i += 1
+                    break
+                if starts_block(ln, True) or is_table(lines, i) or \
+                        (RE_HTML.match(ln) and not RE_TAG.match(ln.lstrip())):
+                    break
+                para.append(ln)
+                i += 1
+            if para:
+                out.append(('para', para))
+        return out
+
+    def parse_list(self, lines, i):
+        n = len(lines)
+        m = list_match(lines[i])
+        ordered = m.group(2)[0].isdigit()
+        start = int(m.group(2)[:-1]) if ordered else 1
+        items, loose = [], False
+        while True:
+            m = list_match(lines[i])
+            mi, mk = len(m.group(1)), m.group(2)
+            sp, first = m.group(3) or '', m.group(4) or ''
+            if not first:
+                c = mi + len(mk) + 1
+            elif len(sp) > 4:
+                c = mi + len(mk) + 1
+                first = ' ' * (len(sp) - 1) + first
+            else:
+                c = mi + len(mk) + len(sp)
+            body = [first]
+            fence = fence_open(first)
+            i += 1
+            while i < n:
+                ln = lines[i]
+                if fence:
+                    t = strip_n(ln, c)
+                    body.append(t)
+                    if fence_close(t, fence):
+                        fence = None
+                    i += 1
+                    continue
+                if not ln.strip():
+                    body.append('')
+                    i += 1
+                    continue
+                ind = indent(ln)
+                if ind < mi + 2 and (list_match(ln) or RE_HR.match(ln)):
+                    break
+                if ind > mi:
+                    t = strip_n(ln, c)
+                    body.append(t)
+                    fence = fence_open(t)
+                    i += 1
+                    continue
+                if body[-1].strip() and not starts_block(ln, True) and not is_table(lines, i):
+                    body.append(ln.strip())
+                    i += 1
+                    continue
+                break
+            had_blank = False
+            while body and not body[-1].strip():
+                body.pop()
+                had_blank = True
+            task = None
+            if body:
+                tm = RE_TASK.match(body[0])
+                if tm:
+                    task = tm.group(1) != ' '
+                    body[0] = tm.group(2) or ''
+            items.append((task, self.parse(body)))
+            if i < n:
+                lm = list_match(lines[i])
+                if lm and indent(lines[i]) < mi + 2 and lm.group(2)[0].isdigit() == ordered:
+                    if had_blank:
+                        loose = True
+                    continue
+            break
+        return ('list', ordered, start, items, loose), i
+
+
+# --------------------------------------------------------------------------
+# Rendering to styled lines
+# --------------------------------------------------------------------------
+class Line:
+    __slots__ = ('pre', 'segs', 'scroll', 'bw', 'frozen', 'blk', 'head', '_plain')
+
+    def __init__(self, segs=None, scroll=False, bw=0, frozen=0, head=False):
+        self.pre = []
+        self.segs = segs or []
+        self.scroll = scroll
+        self.bw = bw
+        self.frozen = frozen
+        self.blk = 0
+        self.head = head
+        self._plain = None
+
+    @property
+    def plain(self):
+        if self._plain is None:
+            self._plain = ''.join(t for t, _ in self.segs)
+        return self._plain
+
+    def width(self):
+        return segw(self.pre) + (self.bw if self.scroll else segw(self.segs))
+
+
+class Opts:
+    def __init__(self, a):
+        self.width = a.width
+        self.wrap_tables = a.wrap_tables
+        self.freeze = not a.no_freeze
+        self.urls = not a.no_urls
+        self.ch = ASC if a.ascii else UNI
+        self.engine = a.syntax if a.syntax != 'off' else 'auto'
+        self.syntax = a.syntax != 'off'
+
+
+class Renderer:
+    def __init__(self, refs, opts):
+        self.o = opts
+        self.ch = opts.ch
+        self.inl = Inline(refs)
+        self.hl_cache = {}
+
+    def highlight(self, lang, body):
+        if not self.o.syntax:
+            return None
+        key = (lang, self.o.engine, tuple(body))
+        if key not in self.hl_cache:
+            self.hl_cache[key] = highlight_code(lang, body, self.o.engine)
+        return self.hl_cache[key]
+
+    def render(self, blocks, width):
+        self.inl.show_urls = self.o.urls
+        if self.o.width:
+            width = min(width, self.o.width)
+        self.tw = width
+        out = []
+        for k, b in enumerate(blocks):
+            ls = self.block(b, width, 0)
+            if not ls:
+                continue
+            if out:
+                bl = Line()
+                bl.blk = k
+                out.append(bl)
+            for l in ls:
+                l.blk = k
+            out.extend(ls)
+        return out
+
+    def seq(self, blocks, width, depth, tight):
+        out, prev = [], None
+        for b in blocks:
+            ls = self.block(b, width, depth)
+            if not ls:
+                continue
+            if prev is not None and (not tight or (b[0] != 'list' and prev[0] != 'list')):
+                out.append(Line())
+            out.extend(ls)
+            prev = b
+        return out
+
+    def block(self, b, width, depth):
+        t = b[0]
+        width = max(width, 8)
+        if t == 'heading':
+            lvl, st = b[1], HEAD[b[1]]
+            segs = self.inl.parse(b[2], st)
+            ls = [Line(s, head=True) for s in wrap(segs, width)]
+            if lvl <= 2:
+                w = max(segw(l.segs) for l in ls)
+                ls.append(Line([(self.ch['h1' if lvl == 1 else 'h2'] * max(w, 3),
+                                 st if lvl == 1 else BORDER)]))
+            return ls
+        if t == 'para':
+            return [Line(s) for s in wrap(self.inl.parse(join_para(b[1])), width)]
+        if t == 'code':
+            lang, body = b[1], b[2] or ['']
+            gut = (self.ch['code'] + ' ', BORDER)
+            bw = max(sw(l) for l in body)
+            ls = [Line([(lang, DIM | I)])] if lang else []
+            hl = self.highlight(lang, body)
+            if hl:
+                ls += [Line(segs, scroll=True, bw=bw) for segs in hl]
+            else:
+                ls += [Line([(l, CODE)], scroll=True, bw=bw) for l in body]
+            for l in ls:
+                l.pre = [gut]
+            return ls
+        if t == 'hr':
+            return [Line([(self.ch['hr'] * min(width, self.tw), BORDER)])]
+        if t == 'html':
+            bw = max(sw(l) for l in b[1])
+            return [Line([(l, DIM)], scroll=True, bw=bw) for l in b[1]]
+        if t == 'quote':
+            return self.quote(b[1], width, depth)
+        if t == 'list':
+            return self.list(b, width, depth)
+        if t == 'table':
+            return self.table(b, width)
+        return []
+
+    def quote(self, blocks, width, depth):
+        label = None
+        if blocks and blocks[0][0] == 'para':
+            m = re.match(r'^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$', blocks[0][1][0], re.I)
+            if m:
+                label = m.group(1).title()
+                rest = blocks[0][1][1:]
+                blocks = ([('para', rest)] if rest else []) + blocks[1:]
+        ls = self.seq(blocks, width - 2, depth, False)
+        if label:
+            ls.insert(0, Line([(label, B | QUOTE)]))
+        for l in ls:
+            l.pre = [(self.ch['quote'] + ' ', QUOTE)] + l.pre
+        return ls
+
+    def list(self, b, width, depth):
+        _, ordered, start, items, loose = b
+        if ordered:
+            labels = ['%d.' % (start + k) for k in range(len(items))]
+            mw = max(len(x) for x in labels)
+            marks = [(x.rjust(mw) + ' ', BULLET) for x in labels]
+        else:
+            bul = self.ch['bullets'][depth % len(self.ch['bullets'])]
+            marks = [(bul + ' ', BULLET)] * len(items)
+        out = []
+        for k, (task, blocks) in enumerate(items):
+            mk = marks[k]
+            if task is not None:
+                box = '[x] ' if task else '[ ] '
+                mk = (box, BULLET | B) if not ordered else (mk[0] + box, BULLET)
+            pw = sw(mk[0])
+            inner = self.seq(blocks, width - pw, depth + 1, not loose) or [Line()]
+            if k and loose:
+                out.append(Line())
+            for j, l in enumerate(inner):
+                l.pre = [mk if j == 0 else (' ' * pw, 0)] + l.pre
+            out.extend(inner)
+        return out
+
+    def table(self, b, width):
+        _, aligns, head, rows = b
+        ch = self.ch
+        ncol = max([len(aligns), len(head)] + [len(r) for r in rows])
+        aligns = list(aligns) + [None] * (ncol - len(aligns))
+        grid = [r + [''] * (ncol - len(r)) for r in [head] + rows]
+        cells = [[split_lines(self.inl.parse(c, B if ri == 0 else 0)) for c in row]
+                 for ri, row in enumerate(grid)]
+        for c in range(ncol):  # right-align columns that are all numbers
+            vals = [r[c] for r in grid[1:] if r[c].strip()]
+            if aligns[c] is None and vals and all(RE_NUM.match(self.inl.plain(v).strip())
+                                                  for v in vals):
+                aligns[c] = 'r'
+        nat = [max(1, max(segw(l) for row in cells for l in row[c])) for c in range(ncol)]
+        widths = nat
+        if self.o.wrap_tables and sum(nat) + 3 * ncol + 1 > width:
+            minw = [min(nat[c], 14, max([1] + [sw(w) for row in cells for l in row[c]
+                                                  for w in ''.join(t for t, _ in l).split()]))
+                    for c in range(ncol)]
+            widths = fit_columns(nat, minw, width - 3 * ncol - 1)
+            if widths != nat:
+                cells = [[[wl for l in cell for wl in wrap(l, widths[c])]
+                          for c, cell in enumerate(row)] for row in cells]
+        total = sum(widths) + 3 * ncol + 1
+        frozen = widths[0] + 3 if self.o.freeze and ncol > 1 else 0
+
+        def border(l, m, r):
+            return Line([(l + m.join(ch['h'] * (w + 2) for w in widths) + r, BORDER)],
+                        scroll=True, bw=total, frozen=frozen)
+
+        def pad(segs, w, al):
+            gap = w - segw(segs)
+            if al == 'r':
+                return [(' ' * gap, 0)] + segs
+            if al == 'c':
+                return [(' ' * (gap // 2), 0)] + segs + [(' ' * (gap - gap // 2), 0)]
+            return segs + [(' ' * gap, 0)]
+
+        multi = any(len(cell) > 1 for row in cells[1:] for cell in row)
+        out = [border(ch['tl'], ch['tm'], ch['tr'])]
+        for ri, row in enumerate(cells):
+            if ri == 1 or (ri > 1 and multi):
+                out.append(border(ch['ml'], ch['mm'], ch['mr']))
+            for k in range(max(len(c) for c in row)):
+                segs = [(ch['v'], BORDER)]
+                for c, cell in enumerate(row):
+                    segs += [(' ', 0)] + pad(cell[k] if k < len(cell) else [], widths[c],
+                                             aligns[c]) + [(' ', 0), (ch['v'], BORDER)]
+                out.append(Line(segs, scroll=True, bw=total, frozen=frozen))
+        out.append(border(ch['bl'], ch['bm'], ch['br']))
+        return out
+
+
+def fit_columns(nat, minw, avail):
+    """Shrink column widths to fit `avail`. Each column first gets its longest word
+    (capped), then the remaining space goes to columns in proportion to how much
+    more they want. Falls back to an even split when even that does not fit."""
+    n = len(nat)
+    if avail < 3 * n:
+        return nat
+    if sum(minw) > avail:
+        widths, wide, budget = list(nat), list(range(n)), avail
+        while True:
+            fair = budget // len(wide)
+            narrow = [c for c in wide if nat[c] <= fair]
+            if not narrow:
+                break
+            for c in narrow:
+                budget -= nat[c]
+                wide.remove(c)
+        fair, extra = divmod(budget, len(wide))
+        for k, c in enumerate(wide):
+            widths[c] = fair + (1 if k < extra else 0)
+        return widths
+    widths = list(minw)
+    extra = avail - sum(minw)
+    want = [nat[c] - minw[c] for c in range(n)]
+    total = sum(want)
+    for c in range(n):
+        widths[c] += min(want[c], extra * want[c] // total) if total else 0
+    left = avail - sum(widths)
+    for c in sorted(range(n), key=lambda c: -(nat[c] - widths[c])):
+        add = min(left, nat[c] - widths[c])
+        widths[c] += add
+        left -= add
+    return widths
+
+
+def join_para(lines):
+    parts = []
+    for k, l in enumerate(lines):
+        last = k == len(lines) - 1
+        t = l.lstrip()
+        if not last and l.endswith('  '):
+            parts.append(t.rstrip() + '\n')
+        elif not last and t.endswith('\\') and not t.endswith('\\\\'):
+            parts.append(t[:-1] + '\n')
+        else:
+            parts.append(t.rstrip() + ('' if last else ' '))
+    return ''.join(parts)
+
+
+# --------------------------------------------------------------------------
+# Plain / ANSI output
+# --------------------------------------------------------------------------
+def sgr(style):
+    codes = []
+    if style & (B | H1 | H2 | H3 | H4):
+        codes.append('1')
+    if style & (DIM | BORDER | URL | SC):
+        codes.append('2')
+    if style & (I | SC):
+        codes.append('3')
+    if style & LINK:
+        codes.append('4')
+    if style & MATCH:
+        codes.append('7')
+    if style & STRIKE:
+        codes.append('9')
+    for flag, col in ((H1, '35'), (H2, '36'), (H3, '32'), (SK, '35'), (SS, '32'),
+                      (SN, '36'), (SF, '34'), (ST, '33'), (SDEL, '31'), (LINK, '34'),
+                      (CODE, '33'), (BULLET, '36'), (QUOTE, '36')):
+        if style & flag:
+            codes.append(col)
+            break
+    return '\x1b[' + ';'.join(codes) + 'm' if codes else ''
+
+
+def emit(lines, color, out=sys.stdout):
+    for ln in lines:
+        parts = []
+        for t, s in ln.pre + ln.segs:
+            code = sgr(s) if color else ''
+            parts.append(code + t + ('\x1b[0m' if code else ''))
+        out.write(''.join(parts).rstrip() + '\n')
+
+
+# --------------------------------------------------------------------------
+# Pager
+# --------------------------------------------------------------------------
+HELP = """\
+  tmd - terminal markdown viewer
+
+  Vertical                         Horizontal (tables, code blocks)
+    j  ↓  Enter   line down          l  →        scroll right
+    k  ↑          line up            h  ←        scroll left
+    Space f PgDn  page down          L  >        scroll right half screen
+    b  PgUp       page up            H  <        scroll left half screen
+    d  u          half page          0  ^        scroll to left edge
+    g  Home       top                $           scroll to right edge
+    G  End        bottom
+    ]  [          next/prev heading
+
+  Search                           Display
+    /pattern      search (regex,     w   toggle tables: scroll / fit-to-screen
+                  smart case)        F   toggle frozen first table column
+    n  N          next/prev match    U   toggle showing link URLs
+                                     s   toggle code syntax highlighting
+    Esc           clear highlight    r   reload file
+                                     q   quit
+
+  Press any key to return."""
+
+
+class App:
+    def __init__(self, name, loader, text, opts):
+        self.name, self.loader, self.o = name, loader, opts
+        self.top = self.hoff = 0
+        self.rx = None
+        self.matches = {}
+        self.mcur = -1
+        self.msg = ''
+        self.load(text)
+
+    def load(self, text):
+        p = Parser()
+        self.blocks = p.document(text)
+        self.renderer = Renderer(p.refs, self.o)
+
+    def rerender(self, keep=True):
+        anchor = None
+        if keep and getattr(self, 'lines', None) and self.top < len(self.lines):
+            blk = self.lines[self.top].blk
+            first = next(k for k, l in enumerate(self.lines) if l.blk == blk)
+            size = sum(1 for l in self.lines if l.blk == blk)
+            anchor = (blk, (self.top - first) / max(size, 1))
+        H, W = self.scr.getmaxyx()
+        self.H, self.W = H, W
+        self.lines = self.renderer.render(self.blocks, W)
+        if anchor:
+            idx = [k for k, l in enumerate(self.lines) if l.blk >= anchor[0]]
+            if idx:
+                size = sum(1 for l in self.lines if l.blk == anchor[0])
+                self.top = idx[0] + int(anchor[1] * size)
+        self.clamp()
+        if self.rx:
+            self.find_all()
+
+    @property
+    def rows(self):
+        return max(1, self.H - 1)
+
+    def clamp(self):
+        self.top = max(0, min(self.top, len(self.lines) - self.rows))
+
+    # ---- drawing
+    def init_colors(self):
+        self.pairs = {}
+        if curses.has_colors():
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            for k, c in enumerate((curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_GREEN,
+                                   curses.COLOR_BLUE, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+                curses.init_pair(k, c, bg)
+                self.pairs[c] = curses.color_pair(k)
+        self.acache = {}
+
+    def attr(self, s):
+        a = self.acache.get(s)
+        if a is not None:
+            return a
+        a = 0
+        if s & (B | H1 | H2 | H3 | H4):
+            a |= curses.A_BOLD
+        if s & (DIM | BORDER | URL | SC):
+            a |= curses.A_DIM
+        if s & (I | SC):
+            a |= getattr(curses, 'A_ITALIC', 0)
+        if s & LINK:
+            a |= curses.A_UNDERLINE
+        if s & MATCH:
+            a |= curses.A_REVERSE
+        for flag, col in ((H1, curses.COLOR_MAGENTA), (H2, curses.COLOR_CYAN),
+                          (H3, curses.COLOR_GREEN), (SK, curses.COLOR_MAGENTA),
+                          (SS, curses.COLOR_GREEN), (SN, curses.COLOR_CYAN),
+                          (SF, curses.COLOR_BLUE), (ST, curses.COLOR_YELLOW),
+                          (SDEL, curses.COLOR_RED), (LINK, curses.COLOR_BLUE),
+                          (CODE, curses.COLOR_YELLOW), (BULLET, curses.COLOR_CYAN),
+                          (QUOTE, curses.COLOR_CYAN)):
+            if s & flag:
+                a |= self.pairs.get(col, 0)
+                break
+        self.acache[s] = a
+        return a
+
+    def put(self, y, x, segs):
+        for t, s in segs:
+            if not t:
+                continue
+            try:
+                self.scr.addstr(y, x, t, self.attr(s))
+            except curses.error:
+                pass
+            x += sw(t)
+        return x
+
+    def draw(self):
+        scr, W = self.scr, self.W
+        scr.erase()
+        wide = 0
+        for y in range(self.rows):
+            idx = self.top + y
+            if idx >= len(self.lines):
+                break
+            ln = self.lines[idx]
+            x = self.put(y, 0, ln.pre)
+            avail = W - x
+            segs = ln.segs
+            if idx in self.matches:
+                segs = highlight(segs, self.matches[idx])
+            if ln.scroll and ln.bw > avail and avail > 4:
+                maxoff = ln.bw - avail
+                wide = max(wide, maxoff)
+                off = min(self.hoff, maxoff)
+                fz = ln.frozen if self.o.freeze and ln.frozen < avail // 2 else 0
+                if fz:
+                    self.put(y, x, slice_segs(segs, 0, fz))
+                self.put(y, x + fz, slice_segs(segs, fz + off, off + avail))
+                if off > 0:
+                    self.put(y, x + fz, [(self.o.ch['left'], BULLET | B)])
+                if off < maxoff:
+                    self.put(y, W - 1, [(self.o.ch['right'], BULLET | B)])
+            else:
+                self.put(y, x, slice_segs(segs, 0, avail))
+        self.hoff = min(self.hoff, wide)
+        self.wide = wide
+        self.status()
+        scr.refresh()
+
+    def status(self):
+        n = len(self.lines)
+        bot = min(self.top + self.rows, n)
+        pct = 100 if bot >= n else int(100 * bot / max(n, 1))
+        left = ' %s  %d-%d/%d %d%%' % (self.name, self.top + 1 if n else 0, bot, n, pct)
+        if self.wide:
+            left += '  ◀▶ h/l col %d/%d' % (self.hoff, self.wide)
+        flags = []
+        if self.o.wrap_tables:
+            flags.append('fit')
+        if not self.o.freeze:
+            flags.append('nofreeze')
+        if not self.o.urls:
+            flags.append('nourls')
+        if not self.o.syntax:
+            flags.append('nosyntax')
+        if flags:
+            left += '  [' + ','.join(flags) + ']'
+        right = self.msg or '? help  q quit'
+        self.msg = ''
+        gap = self.W - 1 - sw(left) - sw(right)
+        line = left + ' ' * max(gap, 1) + right if gap >= 1 else left
+        line = ''.join(t for t, _ in slice_segs([(line, 0)], 0, self.W - 1))
+        try:
+            self.scr.addstr(self.H - 1, 0, line.ljust(self.W - 1), curses.A_REVERSE)
+        except curses.error:
+            pass
+
+    # ---- search
+    def prompt(self, label):
+        s = ''
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            while True:
+                txt = label + s
+                try:
+                    self.scr.move(self.H - 1, 0)
+                    self.scr.clrtoeol()
+                    self.scr.addstr(self.H - 1, 0, txt[-(self.W - 1):])
+                except curses.error:
+                    pass
+                self.scr.refresh()
+                k = self.scr.get_wch()
+                if k in ('\n', '\r', curses.KEY_ENTER):
+                    return s
+                if k == '\x1b' or (k in (curses.KEY_BACKSPACE, '\x7f', '\x08') and not s):
+                    return None
+                if k in (curses.KEY_BACKSPACE, '\x7f', '\x08'):
+                    s = s[:-1]
+                elif k == '\x15':
+                    s = ''
+                elif isinstance(k, str) and k.isprintable():
+                    s += k
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+
+    def find_all(self):
+        self.matches = {}
+        for k, ln in enumerate(self.lines):
+            spans = [m.span() for m in self.rx.finditer(ln.plain) if m.end() > m.start()]
+            if spans:
+                self.matches[k] = spans
+
+    def search(self, pat):
+        flags = 0 if any(c.isupper() for c in pat) else re.I
+        try:
+            self.rx = re.compile(pat, flags)
+        except re.error:
+            self.rx = re.compile(re.escape(pat), flags)
+        self.find_all()
+        self.mcur = self.top - 1
+        self.jump(1)
+
+    def jump(self, d):
+        if not self.rx:
+            self.msg = 'no search pattern'
+            return
+        keys = sorted(self.matches)
+        if not keys:
+            self.msg = 'pattern not found'
+            return
+        nxt = [k for k in keys if k > self.mcur] if d > 0 else [k for k in keys if k < self.mcur]
+        if not nxt:
+            self.msg = 'search wrapped'
+            nxt = keys
+        self.mcur = nxt[0] if d > 0 else nxt[-1]
+        if not (self.top <= self.mcur < self.top + self.rows):
+            self.top = self.mcur - min(3, self.rows // 4)
+            self.clamp()
+        ln = self.lines[self.mcur]
+        if ln.scroll:
+            a, b = self.matches[self.mcur][0]
+            col = sw(ln.plain[:a])
+            end = col + sw(ln.plain[a:b])
+            avail = self.W - segw(ln.pre)
+            fz = ln.frozen if self.o.freeze and ln.frozen < avail // 2 else 0
+            if col >= fz and not (fz + self.hoff <= col and end <= self.hoff + avail - 1):
+                self.hoff = max(0, col - fz - 4)
+        self.msg = 'match %d/%d' % (keys.index(self.mcur) + 1, len(keys))
+
+    # ---- main loop
+    def run(self, scr):
+        self.scr = scr
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.init_colors()
+        self.rerender(keep=False)
+        while True:
+            self.draw()
+            try:
+                k = scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return
+            if k == curses.KEY_RESIZE:
+                self.rerender()
+                continue
+            if self.key(k) is False:
+                return
+
+    def key(self, k):
+        rows, half = self.rows, max(1, self.rows // 2)
+        step = 8
+        if k in ('q', 'Q'):
+            return False
+        elif k in ('j', '\n', '\r', curses.KEY_DOWN, curses.KEY_ENTER, '\x0e', '\x05'):
+            self.top += 1
+        elif k in ('k', curses.KEY_UP, '\x10', '\x19', 'y'):
+            self.top -= 1
+        elif k in (' ', 'f', curses.KEY_NPAGE, '\x06'):
+            self.top += rows - 1
+        elif k in ('b', curses.KEY_PPAGE, '\x02'):
+            self.top -= rows - 1
+        elif k in ('d', '\x04'):
+            self.top += half
+        elif k in ('u', '\x15'):
+            self.top -= half
+        elif k in ('g', curses.KEY_HOME):
+            self.top = 0
+        elif k in ('G', curses.KEY_END):
+            self.top = len(self.lines)
+        elif k in ('l', curses.KEY_RIGHT):
+            self.hoff += step
+        elif k in ('h', curses.KEY_LEFT):
+            self.hoff = max(0, self.hoff - step)
+        elif k in ('L', '>'):
+            self.hoff += self.W // 2
+        elif k in ('H', '<'):
+            self.hoff = max(0, self.hoff - self.W // 2)
+        elif k in ('0', '^'):
+            self.hoff = 0
+        elif k == '$':
+            self.hoff = 10 ** 9
+        elif k in (']', '['):
+            heads = [i for i, l in enumerate(self.lines)
+                     if l.head and (i == 0 or not self.lines[i - 1].head)]
+            if k == ']':
+                nxt = [i for i in heads if i > self.top]
+                if nxt:
+                    self.top = nxt[0]
+            else:
+                prv = [i for i in heads if i < self.top]
+                self.top = prv[-1] if prv else 0
+        elif k == '/':
+            pat = self.prompt('/')
+            if pat:
+                self.search(pat)
+        elif k == 'n':
+            self.jump(1)
+        elif k == 'N':
+            self.jump(-1)
+        elif k == '\x1b':
+            self.rx, self.matches = None, {}
+        elif k == 'w':
+            self.o.wrap_tables = not self.o.wrap_tables
+            self.rerender()
+            self.msg = 'tables: ' + ('fit to screen' if self.o.wrap_tables else 'scroll')
+        elif k == 'F':
+            self.o.freeze = not self.o.freeze
+            self.rerender()
+            self.msg = 'first column ' + ('frozen' if self.o.freeze else 'unfrozen')
+        elif k == 's':
+            self.o.syntax = not self.o.syntax
+            self.rerender()
+            self.msg = 'syntax: ' + syntax_engine_name(self.o.engine if self.o.syntax else 'off')
+        elif k == 'U':
+            self.o.urls = not self.o.urls
+            self.rerender()
+        elif k in ('r', 'R', '\x0c'):
+            if k != '\x0c' and self.loader:
+                try:
+                    self.load(self.loader())
+                    self.msg = 'reloaded'
+                except OSError as e:
+                    self.msg = str(e)
+            self.scr.clear()
+            self.rerender()
+        elif k == '?':
+            self.scr.erase()
+            text = HELP.replace('Press any key', 'Syntax engine: %s.   Press any key'
+                                % syntax_engine_name(self.o.engine))
+            for y, l in enumerate(text.split('\n')[:self.H]):
+                try:
+                    self.scr.addstr(y, 0, l[:self.W - 1])
+                except curses.error:
+                    pass
+            self.scr.refresh()
+            self.scr.get_wch()
+        self.clamp()
+        return True
+
+
+def highlight(segs, spans):
+    out, pos = [], 0
+    for t, s in segs:
+        e = pos + len(t)
+        cuts = sorted({pos, e} | {x for a, b in spans for x in (a, b) if pos < x < e})
+        for a, b in zip(cuts, cuts[1:]):
+            hit = any(sa <= a and b <= sb for sa, sb in spans)
+            out.append((t[a - pos:b - pos], s | MATCH if hit else s))
+        pos = e
+    return out
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def term_size():
+    for fd in (1, 2, 0):
+        try:
+            return os.get_terminal_size(fd)
+        except OSError:
+            pass
+    return shutil.get_terminal_size((80, 24))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog='tmd', description='Terminal markdown viewer with aligned, scrollable tables.')
+    ap.add_argument('file', nargs='?', help="markdown file (default: stdin, or '-')")
+    ap.add_argument('-c', '--cat', action='store_true', help='print rendered output, no pager')
+    ap.add_argument('-p', '--pager', action='store_true',
+                    help='always use the pager, even if the document fits on screen')
+    ap.add_argument('-w', '--width', type=int, metavar='N',
+                    help='maximum width for text (tables/code may still be wider)')
+    ap.add_argument('-t', '--wrap-tables', action='store_true',
+                    help='fit wide tables to the screen by wrapping cells (toggle: w)')
+    ap.add_argument('--no-freeze', action='store_true',
+                    help="don't freeze the first table column when scrolling (toggle: F)")
+    ap.add_argument('-U', '--no-urls', action='store_true',
+                    help='hide link URLs, show only link text (toggle: U)')
+    ap.add_argument('-a', '--ascii', action='store_true', help='ASCII borders and bullets only')
+    ap.add_argument('--syntax', choices=('auto', 'builtin', 'off'), default='auto',
+                    help='code highlighting: Pygments if installed, else built-in (auto); '
+                         'always built-in; or off (toggle: s). Only code blocks that name '
+                         'a language are highlighted.')
+    ap.add_argument('--color', choices=('auto', 'always', 'never'), default='auto',
+                    help='color in --cat / piped output (default: auto)')
+    ap.epilog = ('Default options can be set in the TMD_OPTS environment variable, '
+                 'e.g. TMD_OPTS="-U --width 100". Command-line options are applied after '
+                 'TMD_OPTS, so they win for options that take a value.')
+    try:
+        env = shlex.split(os.environ.get('TMD_OPTS', ''))
+    except ValueError as e:
+        sys.exit('tmd: cannot parse TMD_OPTS: %s' % e)
+    a = ap.parse_args(env + sys.argv[1:])
+
+    locale.setlocale(locale.LC_ALL, '')
+    opts = Opts(a)
+    loader = None
+    if a.file and a.file != '-':
+        path = a.file
+        name = os.path.basename(path)
+
+        def loader():
+            with open(path, encoding='utf-8', errors='replace') as f:
+                return f.read()
+        try:
+            text = loader()
+        except OSError as e:
+            sys.exit('tmd: %s' % e)
+    else:
+        if sys.stdin.isatty():
+            ap.print_usage(sys.stderr)
+            sys.exit(2)
+        name = 'stdin'
+        text = sys.stdin.buffer.read().decode('utf-8', 'replace')
+
+    out_tty = sys.stdout.isatty()
+    color = a.color == 'always' or (a.color == 'auto' and out_tty and not os.environ.get('NO_COLOR'))
+    W, H = term_size()
+    if a.cat or not out_tty:
+        p = Parser()
+        blocks = p.document(text)
+        lines = Renderer(p.refs, opts).render(blocks, W)
+        try:
+            emit(lines, color)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return
+    if not a.pager:
+        p = Parser()
+        lines = Renderer(p.refs, opts).render(p.document(text), W)
+        if len(lines) < H - 1 and all(l.width() <= W for l in lines):
+            emit(lines, color)
+            return
+    if not sys.stdin.isatty():  # input was piped; read keys from the terminal
+        fd = os.open('/dev/tty', os.O_RDONLY)
+        os.dup2(fd, 0)
+        os.close(fd)
+    os.environ.setdefault('ESCDELAY', '25')
+    app = App(name, loader, text, opts)
+    curses.wrapper(app.run)
+
+
+if __name__ == '__main__':
+    main()
