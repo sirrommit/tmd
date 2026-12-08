@@ -34,76 +34,21 @@ LLM-style markdown:
 1. Tag the release
 ```
 
-What `tmd` shows (colors and bold omitted here):
+What `tmd` shows (`docs/deploy.md`):
 
-```text
-Deployment checklist
-────────────────────
-
-┌────────────────┬───────────┬──────────┬─────────────┐
-│ Service        │ Owner     │ Status   │ p99 latency │
-├────────────────┼───────────┼──────────┼─────────────┤
-│ auth-gateway   │ identity  │ healthy  │        88ms │
-│ billing-ledger │ payments  │ degraded │      1200ms │
-│ search         │ discovery │ healthy  │        30ms │
-└────────────────┴───────────┴──────────┴─────────────┘
-
-1. Freeze the release branch
-2. Run make test on CI
-3. Tag the release
-```
+![tmd output: the deployment table aligned with box borders and bold headers, the latency column right-aligned, and the list renumbered 1, 2, 3 with bold and code formatting rendered](docs/cleaned.png)
 
 A table wider than the terminal (80 columns here), scrolled right with `l`.
 The first column stays frozen; `‹` and `›` mark content hidden off-screen, and
-the status bar shows the horizontal position:
+the status bar shows the horizontal position (`docs/backups.md`):
 
-```text
-A very wide table
-─────────────────
-
-┌────‹────────┬─────────────┬─────────────┬───────────────┬────────────────────›
-│ ID ‹tatus   │ Latency p50 │ Latency p99 │ Owner         │ Description        ›
-├────‹────────┼─────────────┼─────────────┼───────────────┼────────────────────›
-│  1 ‹ealthy  │        12ms │        88ms │ identity-team │ Handles OAuth token›
-│  2 ‹egraded │        40ms │      1200ms │ payments      │ Double-entry ledger›
-│  3 ‹ealthy  │         5ms │        30ms │ discovery     │ Consumes the change›
-└────‹────────┴─────────────┴─────────────┴───────────────┴────────────────────›
-
-Misnumbered lists
- sample.md  39-53/142 37%  ◀▶ h/l col 40/148                     ? help  q quit
-```
+![tmd pager showing a wide backup-tool comparison table scrolled sideways: the Tool column stays fixed on the left while the other columns have scrolled, with arrow markers at both edges and the status bar reading col 48 of 78](docs/scrolled.png)
 
 Or press `w` to fit the table to the screen instead, wrapping text inside the
 cells. Each column first gets room for its longest word, and the remaining space
-goes to the columns with the most text (`docs/backups.md` at 80 columns):
+goes to the columns with the most text:
 
-```text
-┌───────────┬──────────┬───────┬────────────┬───────────┬──────────────────────┐
-│ Tool      │ Language │ Dedup │ Encryption │ Remote    │ Notes                │
-│           │          │       │            │ targets   │                      │
-├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
-│ restic    │ Go       │ yes   │ always on  │ S3, B2,   │ Single static        │
-│           │          │       │            │ SFTP,     │ binary; snapshots    │
-│           │          │       │            │ REST,     │ are easy to browse   │
-│           │          │       │            │ rclone    │ and mount with FUSE  │
-├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
-│ borg      │ Python/C │ yes   │ optional   │ SSH only  │ Very fast and space  │
-│           │          │       │            │ (borg     │ efficient; remote    │
-│           │          │       │            │ serve)    │ repositories need    │
-│           │          │       │            │           │ borg on the server   │
-├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
-│ rsnapshot │ Perl     │ hard  │ none       │ SSH via   │ Simple and           │
-│           │          │ links │            │ rsync     │ transparent; every   │
-│           │          │       │            │           │ snapshot is a plain  │
-│           │          │       │            │           │ directory you can cp │
-│           │          │       │            │           │ from                 │
-├───────────┼──────────┼───────┼────────────┼───────────┼──────────────────────┤
-│ duplicity │ Python   │ no    │ GPG        │ S3, SFTP, │ Full plus            │
-│           │          │       │            │ WebDAV,   │ incremental chains;  │
-│           │          │       │            │ many more │ restoring an old     │
-│           │          │       │            │           │ file can be slow     │
-└───────────┴──────────┴───────┴────────────┴───────────┴──────────────────────┘
-```
+![The same backup-tool table fitted to 80 columns, with long cells such as Notes and Remote targets wrapped onto several lines inside their columns](docs/fitted.png)
 
 Scrolling keeps every row on one line, which is easier for comparing across a
 row; fitting shows the whole table at once. `w` switches between them at any
@@ -277,10 +222,11 @@ off, and the help screen (`?`) shows which engine is active.
 
 ## Re-recording the demo
 
-`docs/record-demo.sh` regenerates `docs/demo.gif`. It drives a scripted
-session through tmux, records it with [asciinema](https://asciinema.org) 3.x,
-and converts it with [agg](https://github.com/asciinema/agg); all three must be
-on your `PATH`.
+`docs/record-demo.sh` regenerates `docs/demo.gif`, and `docs/render-screenshots.sh`
+regenerates the PNG screenshots. The demo script drives a scripted session
+through tmux, records it with [asciinema](https://asciinema.org) 3.x, and
+converts it with [agg](https://github.com/asciinema/agg). The screenshot script
+needs tmux, agg, and ffmpeg.
 
 ## License
 
